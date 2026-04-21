@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sistema de Inventario Cloud</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  
+  <!-- Excel & PDF Export Libraries -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+
+  <style>
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: translateY(0); } }
+    .animate-fade-in { animation: fadeIn 0.3s ease-out forwards; }
+    .fade-out { opacity: 0; transition: opacity 0.3s ease; }
+    /* Para evitar que los inputs number muestren flechas raras en algunos navegadores */
+    input[type="number"]::-webkit-inner-spin-button, 
+    input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  </style>
+</head>
+<body class="bg-gray-50 text-gray-900 font-sans antialiased">
+  
+  <!-- Contenedores Globales UI -->
+  <div id="toast-container" class="fixed top-4 right-4 z-[100] flex flex-col gap-2"></div>
+  <div id="modal-container" class="relative z-50"></div>
+  <div id="app-root">
+    <!-- Estado de carga inicial -->
+    <div class="min-h-screen flex flex-col items-center justify-center gap-4">
+       <i data-lucide="loader-2" class="w-10 h-10 animate-spin text-blue-600"></i>
+       <p class="text-gray-500 font-medium">Conectando a la base de datos de Firebase...</p>
+    </div>
+  </div>
+
+  <script type="module">
+    // --- IMPORTACIONES FIREBASE ---
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, setDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // --- CONFIGURACIÓN FIREBASE ---
+    /* 🔥 INSTRUCCIONES PARA USAR TU PROPIO PROYECTO DE FIREBASE:
+      Si sacas este código de aquí para alojarlo en GitHub Pages o Vercel,
+      reemplaza los valores de 'myCustomFirebaseConfig' con las claves de tu proyecto real.
+    */
+    const myCustomFirebaseConfig = {
+  apiKey: "AIzaSyCa5qINbe92UTsK0yTTzVhuNucgsGCT27A",
+  authDomain: "sucontrolsshh.firebaseapp.com",
+  projectId: "sucontrolsshh",
+  storageBucket: "sucontrolsshh.firebasestorage.app",
+  messagingSenderId: "183417064720",
+  appId: "1:183417064720:web:652e37da28d869f7e6e995"
+    };
+
+    // Detectamos si el código se está ejecutando dentro del Canvas o afuera en tu propio servidor
+    const isCanvasEnvironment = typeof __firebase_config !== 'undefined';
+    const firebaseConfig = isCanvasEnvironment ? JSON.parse(__firebase_config) : myCustomFirebaseConfig;
+    
+    // Inicialización de la base de datos
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'mi-inventario-app';
+
+    // --- CONSTANTES ---
+    const STATUSES = ['Bueno', 'Regular', 'Malo', 'En mantenimiento'];
+
+    // --- ESTADO GLOBAL DE LA APP ---
+    window.state = {
+      user: null,
+      role: 'visitor', // 'login', 'visitor', 'admin'
+      view: 'dashboard', // 'dashboard', 'categories', 'spaces', 'products', 'reports'
+      categories: [],
+      spaces: [],
+      products: [],
+      visitorSearch: '',
+      visitorCat: '',
+      visitorSpace: '',
+      adminProdSearch: '',
+      reportCat: 'ALL',
+      reportStatus: 'ALL',
+      reportSpace: 'ALL'
+    };
+
+    let confirmCallback = null;
+    window.productFormData = {}; 
+    window.currentEditId = null;
+
+    // --- SEGURIDAD Y UTILIDADES ---
+    const escapeHTML = (str) => {
+        if (!str) return '';
+        return str.toString().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+    };
+
+    const getSafeStock = (p) => (p.stock && Array.isArray(p.stock)) ? p.stock : [{ status: p.status || 'Bueno', quantity: p.quantity || 0, observation: '', spaceId: '' }];
+    const getTotalStock = (stockArray) => stockArray.reduce((sum, item) => sum + (parseInt(item.quantity) || 0), 0);
+    const getUniqueStatuses = (stockArray) => [...new Set(stockArray.map(item => item.status))];
+    const getSpaceName = (id) => window.state.spaces.find(s => s.id === id)?.name || 'Sin asignar';
+    const getCatName = (id) => window.state.categories.find(c => c.id === id)?.name || 'N/A';
+
+    window.updateDOM = (id, html) => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.innerHTML = html;
+            lucide.createIcons();
+        }
+    };
+
+    window.showToast = (message, type = 'success') => {
+        const container = document.getElementById('toast-container');
+        const bg = type === 'error' ? 'bg-red-600' : 'bg-green-600';
+        const icon = type === 'error' ? 'alert-circle' : 'check-circle-2';
+        const toast = document.createElement('div');
+        toast.className = `flex items-center gap-2 px-4 py-3 rounded-lg shadow-lg text-sm font-medium text-white ${bg} animate-fade-in`;
+        toast.innerHTML = `<i data-lucide="${icon}" class="w-5 h-5"></i> ${escapeHTML(message)}`;
+        container.appendChild(toast);
+        lucide.createIcons();
+        setTimeout(() => {
+            toast.classList.add('fade-out');
+            setTimeout(() => toast.remove(), 300);
+        }, 3000);
+    };
+
+    // --- AUTENTICACIÓN FIREBASE ---
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Error Auth:", err);
+      }
+    };
+
+    onAuthStateChanged(auth, (user) => {
+      window.state.user = user;
+      if (user) {
+        initFirestoreListeners(); // Arrancamos los listeners de la base de datos cuando hay usuario
+      }
+    });
+
+    // --- LISTENERS FIRESTORE (TIEMPO REAL) ---
+    // Aquí es donde Firebase escucha cambios en vivo en la base de datos de Firestore
+    function initFirestoreListeners() {
+      if (!window.state.user) return;
+      
+      // Estructura de colecciones segura
+      const baseCol = (name) => collection(db, 'artifacts', appId, 'public', 'data', name);
+
+      // Listener para Categorías
+      onSnapshot(baseCol('categories'), (snap) => {
+          window.state.categories = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          smartRender();
+      }, err => console.error("Error leyendo categorías en Firebase:", err));
+
+      // Listener para Espacios
+      onSnapshot(baseCol('spaces'), (snap) => {
+          window.state.spaces = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          smartRender();
+      }, err => console.error("Error leyendo espacios en Firebase:", err));
+
+      // Listener para Productos
+      onSnapshot(baseCol('products'), (snap) => {
+          window.state.products = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          smartRender();
+      }, err => console.error("Error leyendo productos en Firebase:", err));
+    }
+
+    // --- NÚCLEO DE RENDERIZADO INTELIGENTE ---
+    function smartRender() {
+        const root = document.getElementById('app-root');
+        
+        if (window.state.role === 'login') {
+            if (!document.getElementById('login-view')) root.innerHTML = getLoginHTML();
+        } 
+        else if (window.state.role === 'visitor') {
+            if (!document.getElementById('visitor-view')) root.innerHTML = getVisitorHTML();
+            else window.updateDOM('visitor-grid', getVisitorGridHTML()); // Solo actualiza grilla
+        } 
+        else if (window.state.role === 'admin') {
+            if (!document.getElementById('admin-layout')) root.innerHTML = getAdminHTML();
+            else refreshAdminContent(); // Solo actualiza tab activo
+        }
+        lucide.createIcons();
+    }
+    
+    // EXPOSICIÓN GLOBAL PARA EVITAR EL ERROR TYPERROR
+    window.smartRender = smartRender;
+
+    function refreshAdminContent() {
+        if (window.state.view === 'dashboard') window.updateDOM('admin-content', getAdminDashboardHTML());
+        else if (window.state.view === 'categories') window.updateDOM('admin-content', getAdminCategoriesHTML());
+        else if (window.state.view === 'spaces') window.updateDOM('admin-content', getAdminSpacesHTML());
+        else if (window.state.view === 'products') window.updateDOM('admin-content', getAdminProductsHTML());
+        else if (window.state.view === 'reports') window.updateDOM('admin-content', getAdminReportsHTML());
+    }
+
+    // --- VISTAS: LOGIN ---
+    window.handleLogin = (e) => {
+        e.preventDefault();
+        const u = document.getElementById('login-user').value;
+        const p = document.getElementById('login-pass').value;
+        // Validación simulada. En un entorno real se usaría signInWithEmailAndPassword de Firebase Auth
+        if (u === 'admin' && p === 'admin') {
+            window.state.role = 'admin';
+            window.state.view = 'dashboard';
+            window.showToast('Bienvenido, Administrador');
+            smartRender();
+        } else {
+            window.showToast('Credenciales incorrectas (Usa admin / admin)', 'error');
+        }
+    };
+
+    function getLoginHTML() {
+        return `
+        <div id="login-view" class="min-h-screen flex items-center justify-center bg-gray-50 p-4">
+            <div class="max-w-md w-full bg-white rounded-2xl shadow-lg p-8">
+              <div class="text-center mb-8">
+                <div class="bg-blue-100 text-blue-600 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
+                  <i data-lucide="package" class="w-8 h-8"></i>
+                </div>
+                <h2 class="text-2xl font-bold text-gray-900">Acceso Administrativo</h2>
+                <p class="text-gray-500 mt-2">Gestiona el inventario en la Nube</p>
+              </div>
+              <form onsubmit="window.handleLogin(event)" class="space-y-6">
+                <div>
+                  <label class="block text-sm font-medium text-gray-700 mb-1">Usuario</label>
+                  <input type="text" id="login-user" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" placeholder="admin">
+                </div>
+                <div>
+                  <label class="block text-sm font-medium text-gray-700 mb-1">Contraseña</label>
+                  <input type="password" id="login-pass" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" placeholder="admin">
+                </div>
+                <button type="submit" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-2.5 rounded-lg transition-colors">Iniciar Sesión</button>
+                <button type="button" onclick="window.state.role='visitor'; window.smartRender()" class="w-full text-gray-500 hover:text-gray-700 text-sm font-medium transition-colors">Volver al modo visitante</button>
+              </form>
+            </div>
+        </div>`;
+    }
+
+    // --- VISTAS: VISITANTE ---
+    window.updateVisitorFilter = (field, val) => { window.state[field] = val; window.updateDOM('visitor-grid', getVisitorGridHTML()); };
+
+    function getBadgeHTML(status) {
+        const styles = {
+            'Bueno': 'bg-green-100 text-green-800 border-green-200',
+            'Regular': 'bg-yellow-100 text-yellow-800 border-yellow-200',
+            'Malo': 'bg-red-100 text-red-800 border-red-200',
+            'En mantenimiento': 'bg-blue-100 text-blue-800 border-blue-200'
+        };
+        const css = styles[status] || 'bg-gray-100 text-gray-800';
+        return `<span class="px-2.5 py-0.5 rounded-full text-xs font-medium border ${css}">${status}</span>`;
+    }
+
+    function getVisitorGridHTML() {
+        const { visitorSearch, visitorCat, visitorSpace, products } = window.state;
+        const filtered = products.filter(p => {
+            const stock = getSafeStock(p);
+            return p.name.toLowerCase().includes(visitorSearch.toLowerCase()) && 
+                   (visitorCat ? p.categoryId === visitorCat : true) &&
+                   (visitorSpace ? stock.some(s => s.spaceId === visitorSpace) : true);
+        });
+
+        if (filtered.length === 0) return `
+            <div class="col-span-full py-12 text-center text-gray-500 bg-white rounded-xl border border-dashed border-gray-300">
+                <i data-lucide="package" class="w-12 h-12 mx-auto text-gray-300 mb-3"></i>
+                <p class="text-lg font-medium text-gray-600">No se encontraron equipos</p>
+                <p class="text-sm">Intenta ajustar tu búsqueda o filtros.</p>
+            </div>`;
+
+        return filtered.map(p => {
+            const stock = getSafeStock(p);
+            const stockToShow = visitorSpace ? stock.filter(s => s.spaceId === visitorSpace) : stock;
+            const total = getTotalStock(stockToShow);
+            if (total === 0 && visitorSpace) return '';
+
+            const spaceSummary = Array.from(new Set(stock.map(s => s.spaceId))).map(spId => {
+                const qty = stock.filter(s => s.spaceId === spId).reduce((s,i) => s + (parseInt(i.quantity)||0), 0);
+                return `<li>${escapeHTML(getSpaceName(spId))}: <span class="font-semibold">${qty} uds</span></li>`;
+            }).join('');
+
+            return `
+            <div class="bg-white rounded-xl shadow-sm border border-gray-100 p-5 hover:shadow-md transition-shadow flex flex-col">
+                <div class="flex justify-between items-start mb-3">
+                    <div class="flex flex-wrap gap-1 max-w-[70%]">${getUniqueStatuses(stockToShow).map(s => getBadgeHTML(s)).join('')}</div>
+                    <span class="text-2xl font-bold text-gray-900">${total}</span>
+                </div>
+                <h3 class="text-lg font-semibold text-gray-800 mb-1">${escapeHTML(p.name)}</h3>
+                <p class="text-sm text-gray-500 flex items-center gap-1 mb-2"><i data-lucide="tags" class="w-3.5 h-3.5"></i> ${escapeHTML(getCatName(p.categoryId))}</p>
+                <div class="mt-auto pt-4 border-t border-gray-50 flex flex-col gap-2">
+                    <div class="flex items-start gap-1.5">
+                      <i data-lucide="map-pin" class="w-3.5 h-3.5 text-gray-400 mt-0.5 shrink-0"></i>
+                      <div class="text-xs text-gray-600">
+                         ${visitorSpace ? `<span class="font-medium">${escapeHTML(getSpaceName(visitorSpace))}</span>` : `<ul class="space-y-0.5">${spaceSummary}</ul>`}
+                      </div>
+                    </div>
+                </div>
+            </div>`;
+        }).join('');
+    }
+
+    function getVisitorHTML() {
+        const catOpts = window.state.categories.map(c => `<option value="${c.id}">${escapeHTML(c.name)}</option>`).join('');
+        const spaceOpts = window.state.spaces.map(s => `<option value="${s.id}">${escapeHTML(s.name)}</option>`).join('');
+
+        return `
+        <div id="visitor-view" class="min-h-screen bg-gray-50">
+            <header class="bg-white border-b border-gray-200 sticky top-0 z-10">
+              <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+                <div class="flex items-center gap-2 text-blue-600">
+                  <i data-lucide="package" class="w-6 h-6"></i><h1 class="text-xl font-bold text-gray-900">Catálogo de Inventario</h1>
+                </div>
+                <button onclick="window.state.role='login'; window.smartRender()" class="flex items-center gap-2 px-4 py-2 bg-gray-100 hover:bg-gray-200 rounded-lg text-sm font-medium transition-colors">
+                  <i data-lucide="log-in" class="w-4 h-4"></i> Acceso Admin
+                </button>
+              </div>
+            </header>
+            <main class="max-w-7xl mx-auto px-4 py-8">
+              <div class="bg-white p-4 rounded-xl shadow-sm border border-gray-100 mb-8 grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div class="relative">
+                  <i data-lucide="search" class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-5 h-5"></i>
+                  <input type="text" placeholder="Buscar equipos..." oninput="window.updateVisitorFilter('visitorSearch', this.value)" class="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+                </div>
+                <select onchange="window.updateVisitorFilter('visitorCat', this.value)" class="w-full px-4 py-2 border border-gray-300 rounded-lg outline-none"><option value="">Todas las categorías</option>${catOpts}</select>
+                <select onchange="window.updateVisitorFilter('visitorSpace', this.value)" class="w-full px-4 py-2 border border-gray-300 rounded-lg outline-none"><option value="">Todos los espacios</option>${spaceOpts}</select>
+              </div>
+              <div id="visitor-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+                ${getVisitorGridHTML()}
+              </div>
+            </main>
+        </div>`;
+    }
+
+    // --- VISTAS: ADMIN LAYOUT ---
+    window.switchAdminView = (v) => { window.state.view = v; window.smartRender(); };
+    window.toggleSidebar = () => { window.state.isSidebarOpen = !window.state.isSidebarOpen; window.smartRender(); };
+
+    function getAdminHTML() {
+        const { view, isSidebarOpen } = window.state;
+        const nav = [
+            { id:'dashboard', i:'layout-dashboard', label:'Resumen' },
+            { id:'spaces', i:'map-pin', label:'Espacios' },
+            { id:'categories', i:'tags', label:'Categorías' },
+            { id:'products', i:'package', label:'Equipos' },
+            { id:'reports', i:'file-text', label:'Reportes' }
+        ];
+        
+        const navHtml = nav.map(n => `
+            <button onclick="window.switchAdminView('${n.id}'); window.state.isSidebarOpen=false" class="w-full flex items-center gap-3 px-4 py-3 rounded-lg transition-colors text-sm font-medium ${view === n.id ? 'bg-blue-600 text-white' : 'hover:bg-gray-800 hover:text-white'}">
+                <i data-lucide="${n.i}" class="w-4 h-4"></i> ${n.label}
+            </button>`).join('');
+
+        return `
+        <div id="admin-layout" class="min-h-screen bg-gray-50 flex flex-col md:flex-row">
+            <div class="md:hidden bg-gray-900 text-white p-4 flex justify-between items-center z-20">
+              <div class="flex items-center gap-2 font-bold text-lg"><i data-lucide="package"></i> Admin</div>
+              <button onclick="window.toggleSidebar()"><i data-lucide="menu"></i></button>
+            </div>
+
+            <aside class="${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'} md:translate-x-0 fixed md:sticky top-0 left-0 h-screen w-64 bg-gray-900 text-gray-300 transition-transform duration-300 z-30 flex flex-col">
+              <div class="p-6 flex items-center gap-3 text-white font-bold text-xl border-b border-gray-800"><i data-lucide="package" class="text-blue-500"></i> Inventario Pro</div>
+              <nav class="flex-1 p-4 space-y-1">${navHtml}</nav>
+              <div class="p-4 border-t border-gray-800">
+                <button onclick="window.state.role='visitor'; window.smartRender()" class="w-full flex items-center gap-3 px-4 py-3 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition-colors text-sm font-medium">
+                  <i data-lucide="log-out" class="w-4 h-4"></i> Cerrar Sesión
+                </button>
+              </div>
+            </aside>
+            ${isSidebarOpen ? `<div class="fixed inset-0 bg-black bg-opacity-50 z-20 md:hidden" onclick="window.toggleSidebar()"></div>` : ''}
+
+            <main class="flex-1 p-4 sm:p-8 md:p-10 w-full overflow-x-hidden" id="admin-content">
+                ${view === 'dashboard' ? getAdminDashboardHTML() : (view === 'categories' ? getAdminCategoriesHTML() : (view === 'spaces' ? getAdminSpacesHTML() : (view === 'products' ? getAdminProductsHTML() : getAdminReportsHTML())))}
+            </main>
+        </div>`;
+    }
+
+    // --- ADMIN: DASHBOARD ---
+    window.seedDummyData = async () => {
+        if(!window.state.user) return;
+        window.showToast('Subiendo datos de prueba a la base de datos...', 'success');
+        try {
+            const { INITIAL_CATEGORIES, INITIAL_SPACES, INITIAL_PRODUCTS } = getDummyData();
+            const col = (name) => collection(db, 'artifacts', appId, 'public', 'data', name);
+            for(let c of INITIAL_CATEGORIES) await setDoc(doc(col('categories'), c.id), {name: c.name});
+            for(let s of INITIAL_SPACES) await setDoc(doc(col('spaces'), s.id), {name: s.name});
+            for(let p of INITIAL_PRODUCTS) await setDoc(doc(col('products'), p.id), {name: p.name, categoryId: p.categoryId, stock: p.stock});
+            window.showToast('¡Datos guardados con éxito en Firebase!', 'success');
+        } catch(e) { window.showToast('Error escribiendo en Firestore', 'error'); console.error(e); }
+    }
+
+    function getAdminDashboardHTML() {
+        const { categories, products } = window.state;
+        
+        let emptyState = '';
+        if (categories.length === 0 && products.length === 0) {
+            emptyState = `<div class="mt-8 bg-blue-50 border border-blue-200 rounded-xl p-6 flex flex-col items-center justify-center text-center">
+                <i data-lucide="cloud-download" class="w-10 h-10 text-blue-500 mb-3"></i>
+                <h3 class="text-lg font-bold text-gray-800 mb-2">Tu base de datos de Firebase está vacía</h3>
+                <p class="text-gray-600 mb-4 text-sm max-w-md">Para visualizar cómo funciona el sistema, puedes generar datos de prueba automáticamente.</p>
+                <button onclick="window.seedDummyData()" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 rounded-lg font-medium shadow-sm transition-colors">Generar Datos de Prueba</button>
+            </div>`;
+        }
+
+        const barsHtml = categories.map(cat => {
+            const catProds = products.filter(p => p.categoryId === cat.id);
+            const totalQty = catProds.reduce((sum, p) => sum + getTotalStock(getSafeStock(p)), 0);
+            const buenoQty = catProds.reduce((sum, p) => sum + getSafeStock(p).filter(s => s.status === 'Bueno').reduce((s, i) => s + (parseInt(i.quantity)||0), 0), 0);
+            const percentage = totalQty > 0 ? (buenoQty / totalQty) * 100 : 0;
+            return `
+            <div>
+              <div class="flex justify-between text-sm mb-1">
+                <span class="font-medium text-gray-700">${escapeHTML(cat.name)}</span>
+                <span class="text-gray-500">${buenoQty} de ${totalQty} uds. (${percentage.toFixed(1)}%)</span>
+              </div>
+              <div class="w-full bg-gray-100 rounded-full h-2.5">
+                <div class="bg-green-500 h-2.5 rounded-full transition-all" style="width: ${percentage}%"></div>
+              </div>
+            </div>`;
+        }).join('');
+
+        return `
+        <div class="space-y-6">
+          <h2 class="text-2xl font-bold text-gray-800">Panel General</h2>
+          <div class="bg-white rounded-xl shadow-sm border border-gray-100 p-6">
+            <h3 class="text-lg font-semibold text-gray-800 mb-4">Estado de Salud por Categoría (Equipos Buenos)</h3>
+            <div class="space-y-4">${barsHtml || '<p class="text-gray-400 text-sm italic">Agrega categorías y equipos para ver estadísticas de Firestore.</p>'}</div>
+          </div>
+          ${emptyState}
+        </div>`;
+    }
+
+    // --- MODALES Y ACCIONES GENÉRICAS ---
+    window.closeModal = () => { document.getElementById('modal-container').innerHTML = ''; };
+    
+    window.requestConfirm = (title, msg, actionFnStr) => {
+        const html = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50 backdrop-blur-sm p-4 animate-fade-in">
+          <div class="bg-white rounded-xl shadow-2xl w-full max-w-md overflow-hidden p-6">
+            <h3 class="text-lg font-semibold text-gray-800 border-b pb-4">${escapeHTML(title)}</h3>
+            <p class="text-gray-600 mt-4">${escapeHTML(msg)}</p>
+            <div class="flex gap-3 justify-end mt-6">
+              <button onclick="window.closeModal()" class="px-4 py-2 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg text-sm font-medium">Cancelar</button>
+              <button onclick="${actionFnStr}; window.closeModal()" class="px-4 py-2 text-white bg-red-600 hover:bg-red-700 rounded-lg text-sm font-medium">Confirmar</button>
+            </div>
+          </div>
+        </div>`;
+        document.getElementById('modal-container').innerHTML = html;
+        lucide.createIcons();
+    };
+
+    // --- ADMIN: CATEGORIAS (ESCRIBIR EN FIRESTORE) ---
+    window.openCatModal = (id = null) => {
+        window.currentEditId = id;
+        const cat = window.state.categories.find(c => c.id === id);
+        const html = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50 backdrop-blur-sm p-4 animate-fade-in">
+          <div class="bg-white rounded-xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div class="px-6 py-4 border-b flex justify-between items-center"><h3 class="text-lg font-bold">${id ? 'Editar' : 'Nueva'} Categoría</h3><button onclick="window.closeModal()"><i data-lucide="x"></i></button></div>
+            <div class="p-6 space-y-4">
+              <label class="block text-sm font-medium text-gray-700">Nombre</label>
+              <input type="text" id="cat-name-input" value="${cat ? escapeHTML(cat.name) : ''}" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 outline-none">
+              <div class="flex justify-end gap-3 pt-4 border-t"><button onclick="window.closeModal()" class="px-4 py-2 bg-gray-100 rounded-lg">Cancelar</button><button onclick="window.saveCat()" class="px-4 py-2 bg-blue-600 text-white rounded-lg">Guardar en Nube</button></div>
+            </div>
+          </div>
+        </div>`;
+        document.getElementById('modal-container').innerHTML = html;
+        lucide.createIcons();
+    };
+
+    window.saveCat = async () => {
+        if (!window.state.user) return;
+        const name = document.getElementById('cat-name-input').value.trim();
+        if (!name) return window.showToast('Nombre requerido', 'error');
+        const ref = collection(db, 'artifacts', appId, 'public', 'data', 'categories');
+        
+        // Uso de Firestore para actualizar/crear
+        if (window.currentEditId) await updateDoc(doc(ref, window.currentEditId), { name });
+        else await addDoc(ref, { name });
+        
+        window.closeModal();
+        window.showToast('Categoría guardada en Firestore');
+    };
+
+    window.deleteCat = async (id) => {
+        if (!window.state.user) return;
+        if (window.state.products.some(p => p.categoryId === id)) return window.showToast('Error: Hay productos asignados a esta categoría.', 'error');
+        
+        // Uso de Firestore para eliminar
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'categories', id));
+        window.showToast('Categoría eliminada de la base de datos');
+    };
+
+    function getAdminCategoriesHTML() {
+        const rows = window.state.categories.map(c => {
+            const count = window.state.products.filter(p => p.categoryId === c.id).length;
+            return `
+            <tr class="hover:bg-gray-50 border-b border-gray-100">
+                <td class="p-4 font-medium">${escapeHTML(c.name)}</td>
+                <td class="p-4 text-center"><span class="bg-gray-100 px-2 py-1 rounded text-xs">${count}</span></td>
+                <td class="p-4 flex justify-end gap-2">
+                    <button onclick="window.openCatModal('${c.id}')" class="text-blue-600 p-1"><i data-lucide="edit-2" class="w-4 h-4"></i></button>
+                    <button onclick="window.requestConfirm('Eliminar', '¿Borrar categoría?', 'window.deleteCat(\\'${c.id}\\')')" class="text-red-600 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                </td>
+            </tr>`;
+        }).join('');
+
+        return `
+        <div class="space-y-6">
+          <div class="flex justify-between items-center"><h2 class="text-2xl font-bold">Categorías</h2><button onclick="window.openCatModal()" class="bg-blue-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 text-sm"><i data-lucide="plus" class="w-4 h-4"></i> Nueva Categoría</button></div>
+          <div class="bg-white rounded-xl shadow-sm border overflow-hidden">
+            <table class="w-full text-left text-sm"><thead class="bg-gray-50 text-gray-600 border-b"><tr><th class="p-4">Nombre</th><th class="p-4 text-center">Asociados</th><th class="p-4 text-right">Acciones</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="p-8 text-center text-gray-500">Sin datos</td></tr>'}</tbody></table>
+          </div>
+        </div>`;
+    }
+
+    // --- ADMIN: SPACES ---
+    window.openSpaceModal = (id = null) => {
+        window.currentEditId = id;
+        const space = window.state.spaces.find(s => s.id === id);
+        const html = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50 backdrop-blur-sm p-4 animate-fade-in">
+          <div class="bg-white rounded-xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div class="px-6 py-4 border-b flex justify-between items-center"><h3 class="text-lg font-bold">${id ? 'Editar' : 'Nuevo'} Espacio</h3><button onclick="window.closeModal()"><i data-lucide="x"></i></button></div>
+            <div class="p-6 space-y-4">
+              <label class="block text-sm font-medium text-gray-700">Ubicación</label>
+              <input type="text" id="space-name-input" value="${space ? escapeHTML(space.name) : ''}" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 outline-none">
+              <div class="flex justify-end gap-3 pt-4 border-t"><button onclick="window.closeModal()" class="px-4 py-2 bg-gray-100 rounded-lg">Cancelar</button><button onclick="window.saveSpace()" class="px-4 py-2 bg-blue-600 text-white rounded-lg">Guardar en Nube</button></div>
+            </div>
+          </div>
+        </div>`;
+        document.getElementById('modal-container').innerHTML = html;
+        lucide.createIcons();
+    };
+
+    window.saveSpace = async () => {
+        if (!window.state.user) return;
+        const name = document.getElementById('space-name-input').value.trim();
+        if (!name) return window.showToast('Nombre requerido', 'error');
+        const ref = collection(db, 'artifacts', appId, 'public', 'data', 'spaces');
+        
+        // Firestore calls
+        if (window.currentEditId) await updateDoc(doc(ref, window.currentEditId), { name });
+        else await addDoc(ref, { name });
+        
+        window.closeModal();
+        window.showToast('Espacio guardado en Firebase');
+    };
+
+    window.deleteSpace = async (id) => {
+        if (!window.state.user) return;
+        if (window.state.products.some(p => getSafeStock(p).some(s => s.spaceId === id))) return window.showToast('Error: Hay equipos en este espacio.', 'error');
+        
+        // Firestore call
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'spaces', id));
+        window.showToast('Espacio eliminado permanentemente');
+    };
+
+    function getAdminSpacesHTML() {
+        const rows = window.state.spaces.map(s => {
+            const count = window.state.products.reduce((sum, p) => sum + getSafeStock(p).filter(st => st.spaceId === s.id).reduce((c, i) => c + (parseInt(i.quantity)||0), 0), 0);
+            return `
+            <tr class="hover:bg-gray-50 border-b border-gray-100">
+                <td class="p-4 font-medium flex items-center gap-2"><i data-lucide="map-pin" class="w-4 h-4 text-gray-400"></i> ${escapeHTML(s.name)}</td>
+                <td class="p-4 text-center"><span class="bg-blue-50 text-blue-700 px-2 py-1 rounded text-xs">${count} uds</span></td>
+                <td class="p-4 flex justify-end gap-2">
+                    <button onclick="window.openSpaceModal('${s.id}')" class="text-blue-600 p-1"><i data-lucide="edit-2" class="w-4 h-4"></i></button>
+                    <button onclick="window.requestConfirm('Eliminar', '¿Borrar espacio?', 'window.deleteSpace(\\'${s.id}\\')')" class="text-red-600 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                </td>
+            </tr>`;
+        }).join('');
+
+        return `
+        <div class="space-y-6">
+          <div class="flex justify-between items-center"><h2 class="text-2xl font-bold">Ubicaciones</h2><button onclick="window.openSpaceModal()" class="bg-blue-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 text-sm"><i data-lucide="plus" class="w-4 h-4"></i> Nuevo Espacio</button></div>
+          <div class="bg-white rounded-xl shadow-sm border overflow-hidden">
+            <table class="w-full text-left text-sm"><thead class="bg-gray-50 text-gray-600 border-b"><tr><th class="p-4">Nombre</th><th class="p-4 text-center">Unidades Físicas</th><th class="p-4 text-right">Acciones</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="p-8 text-center text-gray-500">Sin datos en Firestore</td></tr>'}</tbody></table>
+          </div>
+        </div>`;
+    }
+
+    // --- ADMIN: PRODUCTOS Y LOTES ---
+    window.updateProdSearch = (val) => { window.state.adminProdSearch = val; window.updateDOM('admin-products-table', getAdminProductsTableHTML()); };
+
+    function getAdminProductsHTML() {
+        return `
+        <div class="space-y-6">
+          <div class="flex justify-between items-center"><h2 class="text-2xl font-bold">Equipos e Inventario</h2><button onclick="window.openProdModal()" class="bg-blue-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 text-sm"><i data-lucide="plus" class="w-4 h-4"></i> Agregar Equipo</button></div>
+          <div class="bg-white p-4 rounded-xl shadow-sm border">
+            <div class="relative mb-4"><i data-lucide="search" class="absolute left-3 top-2.5 text-gray-400 w-5 h-5"></i><input type="text" placeholder="Buscar por nombre..." oninput="window.updateProdSearch(this.value)" class="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg outline-none text-sm"></div>
+            <div id="admin-products-table" class="overflow-x-auto">${getAdminProductsTableHTML()}</div>
+          </div>
+        </div>`;
+    }
+
+    function getAdminProductsTableHTML() {
+        const filtered = window.state.products.filter(p => p.name.toLowerCase().includes(window.state.adminProdSearch.toLowerCase()));
+        const rows = filtered.map(p => {
+            const stock = getSafeStock(p);
+            const total = getTotalStock(stock);
+            const stockHtml = stock.map(st => `
+                <div class="flex flex-col gap-0.5 bg-gray-50 p-2 rounded border border-gray-100">
+                    <div class="flex items-center gap-2 text-xs text-gray-700">
+                      <i data-lucide="map-pin" class="w-3 h-3 text-blue-500"></i> ${escapeHTML(getSpaceName(st.spaceId))}: <span class="font-bold text-gray-900">${st.quantity} uds.</span> ${getBadgeHTML(st.status)}
+                    </div>
+                    ${st.observation ? `<span class="text-gray-500 italic text-[10px] pl-4 flex items-center gap-1"><i data-lucide="message-square" class="w-3 h-3"></i> ${escapeHTML(st.observation)}</span>` : ''}
+                </div>`).join('');
+
+            return `
+            <tr class="hover:bg-gray-50 border-b border-gray-100 align-top">
+                <td class="p-4 font-medium">${escapeHTML(p.name)}</td>
+                <td class="p-4">${escapeHTML(getCatName(p.categoryId))}</td>
+                <td class="p-4"><div class="flex flex-col gap-2 min-w-[280px]">${stockHtml}</div></td>
+                <td class="p-4 text-center font-bold text-lg">${total}</td>
+                <td class="p-4 flex justify-end gap-2 pt-6">
+                    <button onclick="window.openProdModal('${p.id}')" class="text-blue-600 p-1"><i data-lucide="edit-2" class="w-4 h-4"></i></button>
+                    <button onclick="window.requestConfirm('Eliminar', '¿Borrar equipo por completo?', 'window.deleteProd(\\'${p.id}\\')')" class="text-red-600 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                </td>
+            </tr>`;
+        }).join('');
+
+        return `<table class="w-full text-left text-sm"><thead class="bg-gray-50 text-gray-600 border-b"><tr><th class="p-4">Equipo</th><th class="p-4">Categoría</th><th class="p-4">Lotes (Ubicación)</th><th class="p-4 text-center">Stock</th><th class="p-4 text-right">Acciones</th></tr></thead><tbody>${rows || '<tr><td colspan="5" class="p-8 text-center text-gray-500">No se encontraron equipos</td></tr>'}</tbody></table>`;
+    }
+
+    // --- LOGICA MODAL PRODUCTO (MANUAL DOM) ---
+    window.openProdModal = (id = null) => {
+        if (window.state.categories.length === 0) return window.showToast('Crea una categoría primero', 'error');
+        if (window.state.spaces.length === 0) return window.showToast('Crea un espacio físico primero', 'error');
+
+        window.currentEditId = id;
+        const prod = window.state.products.find(p => p.id === id);
+        
+        window.productFormData = prod ? 
+            { name: prod.name, categoryId: prod.categoryId, stock: JSON.parse(JSON.stringify(getSafeStock(prod))) } : 
+            { name: '', categoryId: window.state.categories[0].id, stock: [{ status: 'Bueno', quantity: 1, observation: '', spaceId: window.state.spaces[0].id }] };
+
+        const html = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50 p-4 animate-fade-in">
+          <div class="bg-white rounded-xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div class="px-6 py-4 border-b flex justify-between items-center"><h3 class="text-lg font-bold">${id ? 'Editar' : 'Nuevo'} Equipo</h3><button onclick="window.closeModal()"><i data-lucide="x"></i></button></div>
+            <div class="p-6 overflow-y-auto space-y-5">
+              <div class="grid grid-cols-2 gap-4">
+                <div class="col-span-2"><label class="block text-sm font-medium text-gray-700">Nombre</label><input type="text" oninput="window.productFormData.name=this.value" value="${escapeHTML(window.productFormData.name)}" class="w-full px-3 py-2 border rounded-lg outline-none"></div>
+                <div class="col-span-2"><label class="block text-sm font-medium text-gray-700">Categoría</label>
+                  <select onchange="window.productFormData.categoryId=this.value" class="w-full px-3 py-2 border rounded-lg outline-none bg-white">
+                    ${window.state.categories.map(c => `<option value="${c.id}" ${c.id === window.productFormData.categoryId ? 'selected':''}>${escapeHTML(c.name)}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+              <div class="border-t pt-4">
+                <div class="flex justify-between items-center mb-3"><label class="text-sm font-medium text-gray-800">Lotes Físicos</label><button onclick="window.addStockRow()" class="text-xs font-semibold text-blue-600 bg-blue-50 px-2 py-1.5 rounded flex items-center gap-1"><i data-lucide="plus" class="w-3 h-3"></i> Añadir Lote</button></div>
+                <div id="stock-rows-container" class="space-y-3">${getStockRowsHTML()}</div>
+              </div>
+              <div class="flex justify-end gap-3 border-t pt-4"><button onclick="window.closeModal()" class="px-4 py-2 bg-gray-100 rounded-lg">Cancelar</button><button onclick="window.saveProd()" class="px-4 py-2 bg-blue-600 text-white rounded-lg">Guardar Equipo en Nube</button></div>
+            </div>
+          </div>
+        </div>`;
+        document.getElementById('modal-container').innerHTML = html;
+        lucide.createIcons();
+    };
+
+    function getStockRowsHTML() {
+        const { spaces } = window.state;
+        return window.productFormData.stock.map((st, i) => `
+        <div class="bg-gray-50 border p-3 rounded-lg relative">
+            ${window.productFormData.stock.length > 1 ? `<button onclick="window.removeStockRow(${i})" class="absolute top-2 right-2 text-gray-400 hover:text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3 pr-6">
+                <div><label class="block text-xs font-medium text-gray-500">Espacio</label><select onchange="window.updateStockRow(${i}, 'spaceId', this.value)" class="w-full p-1.5 text-sm border rounded outline-none bg-white">${spaces.map(s => `<option value="${s.id}" ${s.id===st.spaceId?'selected':''}>${escapeHTML(s.name)}</option>`).join('')}</select></div>
+                <div><label class="block text-xs font-medium text-gray-500">Estado</label><select onchange="window.updateStockRow(${i}, 'status', this.value)" class="w-full p-1.5 text-sm border rounded outline-none bg-white">${STATUSES.map(s => `<option value="${s}" ${s===st.status?'selected':''}>${s}</option>`).join('')}</select></div>
+                <div><label class="block text-xs font-medium text-gray-500">Cant.</label><input type="number" min="0" value="${st.quantity}" oninput="window.updateStockRow(${i}, 'quantity', this.value)" class="w-full p-1.5 text-sm border rounded outline-none"></div>
+            </div>
+            <div><label class="block text-xs font-medium text-gray-500">Obs.</label><input type="text" value="${escapeHTML(st.observation)}" oninput="window.updateStockRow(${i}, 'observation', this.value)" class="w-full p-1.5 text-sm border rounded outline-none" placeholder="Ej. Lote dañado..."></div>
+        </div>`).join('');
+    }
+
+    window.addStockRow = () => {
+        window.productFormData.stock.push({ status: 'Bueno', quantity: 1, observation: '', spaceId: window.state.spaces[0]?.id || '' });
+        window.updateDOM('stock-rows-container', getStockRowsHTML());
+    };
+    window.removeStockRow = (i) => {
+        window.productFormData.stock.splice(i, 1);
+        window.updateDOM('stock-rows-container', getStockRowsHTML());
+    };
+    window.updateStockRow = (index, field, val) => {
+        window.productFormData.stock[index][field] = field === 'quantity' ? (parseInt(val)||0) : val;
+    };
+
+    window.saveProd = async () => {
+        if (!window.state.user) return;
+        const { name, categoryId, stock } = window.productFormData;
+        if (!name.trim() || !categoryId || stock.length === 0) return window.showToast('Nombre y lotes requeridos', 'error');
+        
+        const validStock = stock.filter(s => s.quantity > 0 && s.spaceId);
+        if (validStock.length === 0) return window.showToast('Registra lotes válidos con espacio y cantidad > 0', 'error');
+
+        const payload = { name: name.trim(), categoryId, stock: validStock };
+        const ref = collection(db, 'artifacts', appId, 'public', 'data', 'products');
+        
+        if (window.currentEditId) await updateDoc(doc(ref, window.currentEditId), payload);
+        else await addDoc(ref, payload);
+        
+        window.closeModal();
+        window.showToast('Datos guardados en Firebase');
+    };
+
+    window.deleteProd = async (id) => {
+        if (!window.state.user) return;
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'products', id));
+        window.showToast('Eliminado permanentemente');
+    };
+
+    // --- ADMIN: REPORTES EXCEL Y PDF ---
+    window.updateRepFilter = (field, val) => { window.state[field] = val; };
+
+    function getFlattenedData() {
+        const { reportCat, reportStatus, reportSpace, products } = window.state;
+        const flat = [];
+        products.forEach(p => {
+            if (reportCat !== 'ALL' && p.categoryId !== reportCat) return;
+            getSafeStock(p).forEach(st => {
+                if (reportStatus !== 'ALL' && st.status !== reportStatus) return;
+                if (reportSpace !== 'ALL' && st.spaceId !== reportSpace) return;
+                flat.push({
+                    catName: getCatName(p.categoryId),
+                    spaceName: getSpaceName(st.spaceId),
+                    name: p.name,
+                    status: st.status,
+                    qty: st.quantity,
+                    obs: st.observation || '-'
+                });
+            });
+        });
+        return flat;
+    }
+
+    window.exportExcel = () => {
+        const data = getFlattenedData().map(i => ({'Ubicación': i.spaceName, 'Equipo': i.name, 'Categoría': i.catName, 'Estado': i.status, 'Cant.': i.qty, 'Obs.': i.obs}));
+        if(!data.length) return window.showToast('Sin datos para exportar', 'error');
+        const ws = window.XLSX.utils.json_to_sheet(data);
+        const wb = window.XLSX.utils.book_new();
+        window.XLSX.utils.book_append_sheet(wb, ws, "Inventario");
+        window.XLSX.writeFile(wb, `Inventario_${Date.now()}.xlsx`);
+    };
+
+    window.exportPDF = () => {
+        const data = getFlattenedData();
+        if(!data.length) return window.showToast('Sin datos para exportar', 'error');
+        const doc = new window.jspdf.jsPDF();
+        doc.setFontSize(18); doc.setTextColor(30, 58, 138); doc.text('Reporte Cloud de Inventario', 14, 22);
+        doc.setFontSize(10); doc.setTextColor(100); doc.text(`Fecha: ${new Date().toLocaleString()}`, 14, 30);
+        doc.text(`Total lotes: ${data.length} | Uds Físicas: ${data.reduce((s, i) => s + i.qty, 0)}`, 14, 36);
+        doc.autoTable({
+            head: [["Ubicación", "Equipo", "Categoría", "Est.", "Cant."]],
+            body: data.map(i => [i.spaceName, i.name, i.catName, i.status, i.qty.toString()]),
+            startY: 45, theme: 'grid', headStyles: { fillColor: [37, 99, 235] }
+        });
+        doc.save(`Inventario_${Date.now()}.pdf`);
+    };
+
+    function getAdminReportsHTML() {
+        const { reportSpace, reportCat, reportStatus, spaces, categories } = window.state;
+        return `
+        <div class="space-y-6">
+          <h2 class="text-2xl font-bold">Descargar Reportes</h2>
+          <div class="bg-white p-6 rounded-xl shadow-sm border max-w-4xl">
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+              <select onchange="window.updateRepFilter('reportSpace', this.value)" class="w-full p-2.5 border rounded outline-none"><option value="ALL">Todas las ubicaciones</option>${spaces.map(s => `<option value="${s.id}" ${s.id===reportSpace?'selected':''}>${escapeHTML(s.name)}</option>`).join('')}</select>
+              <select onchange="window.updateRepFilter('reportCat', this.value)" class="w-full p-2.5 border rounded outline-none"><option value="ALL">Todas las categorías</option>${categories.map(c => `<option value="${c.id}" ${c.id===reportCat?'selected':''}>${escapeHTML(c.name)}</option>`).join('')}</select>
+              <select onchange="window.updateRepFilter('reportStatus', this.value)" class="w-full p-2.5 border rounded outline-none"><option value="ALL">Todos los estados</option>${STATUSES.map(s => `<option value="${s}" ${s===reportStatus?'selected':''}>${s}</option>`).join('')}</select>
+            </div>
+            <div class="flex gap-4 border-t pt-4">
+              <button onclick="window.exportExcel()" class="flex-1 bg-green-600 text-white py-3 rounded-lg flex justify-center gap-2 font-medium"><i data-lucide="file-spreadsheet"></i> Excel (.xlsx)</button>
+              <button onclick="window.exportPDF()" class="flex-1 bg-red-600 text-white py-3 rounded-lg flex justify-center gap-2 font-medium"><i data-lucide="file-text"></i> PDF (.pdf)</button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    // --- ARRANQUE ---
+    function getDummyData() {
+        return {
+            INITIAL_CATEGORIES: [{ id: 'c1', name: 'Laptops y Computadoras' }, { id: 'c2', name: 'Proyectores y Audiovisual' }, { id: 'c3', name: 'Mobiliario de Oficina' }],
+            INITIAL_SPACES: [{ id: 'loc1', name: 'Almacén Principal' }, { id: 'loc2', name: 'Salón 5to B' }, { id: 'loc3', name: 'Auditorio' }],
+            INITIAL_PRODUCTS: [
+              { id: 'p1', categoryId: 'c1', name: 'ThinkPad T14', stock: [{ status: 'Bueno', quantity: 15, observation: '', spaceId: 'loc1' }] },
+              { id: 'p2', categoryId: 'c2', name: 'Proyector Epson', stock: [{ status: 'Regular', quantity: 2, observation: 'Lámpara tenue', spaceId: 'loc3' }] },
+              { id: 'p3', categoryId: 'c3', name: 'Sillas Ergonómicas', stock: [{ status: 'Bueno', quantity: 6, observation: '', spaceId: 'loc2' }, { status: 'Malo', quantity: 2, observation: 'Rotas', spaceId: 'loc1' }] }
+            ]
+        };
+    }
+
+    initAuth();
+
+  </script>
+</body>
+</html>
